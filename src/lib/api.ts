@@ -197,9 +197,25 @@ export const verifyPayment = (reference: string) =>
   callFunction<{ paid: boolean; premium_until?: string; status?: string }>('food-pay', { action: 'verify', reference })
 
 // ---------- Ask AI ----------
-export type AiMsg = { role: 'user' | 'assistant'; content: string }
+export type AiMsg = { role: 'user' | 'assistant'; content: string; by?: 'human' }
 export const askFood = (messages: AiMsg[], weekStart: string, today: string) =>
-  callFunction<{ reply: string; changed: boolean; recipe?: { food_id: string; name: string } | null; used_today: number; daily_limit: number; premium: boolean }>('food-ai', { messages, week_start: weekStart, today, lang: currentLang() })
+  callFunction<{ reply: string; changed: boolean; recipe?: { food_id: string; name: string } | null; used_today: number; daily_limit: number; premium: boolean; session_id?: string; escalated?: boolean }>('food-ai', { messages, week_start: weekStart, today, lang: currentLang() })
+
+// "Talk to a human": hands the conversation so far to CDM support. Returns the new session id, which
+// the widget then polls for replies. Nothing is kept for an ordinary Ask AI conversation -- a chat
+// only exists once someone asks for a human (or the AI itself judges one is needed).
+export const requestHuman = (messages: AiMsg[], page?: string) =>
+  callFunction<{ reply: string; session_id?: string; escalated?: boolean }>('food-ai', { action: 'handoff', messages: messages.map(({ role, content }) => ({ role, content })), page })
+
+export type ChatPollMsg = { id: number; sender: 'ai' | 'customer' | 'human'; body: string }
+export type ChatPollResult = { status: 'needs_human' | 'human_active' | 'closed'; messages: ChatPollMsg[] }
+// Polled every few seconds once escalated, the same "check back shortly" pattern as everywhere else
+// in this app, instead of a realtime subscription.
+export const pollChat = (sessionId: string, afterId: number) =>
+  callFunction<ChatPollResult>('food-ai', { action: 'poll', session_id: sessionId, after_id: afterId })
+
+export const sendChatMessage = (sessionId: string, body: string) =>
+  callFunction<{ ok: true }>('food-ai', { action: 'send', session_id: sessionId, body })
 
 // ---------- recipes (Premium) ----------
 export const getRecipe = (foodId: string) =>

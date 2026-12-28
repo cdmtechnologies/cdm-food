@@ -2,9 +2,16 @@ import { aiOff, aiOffResponse } from './ai_switch.ts'
 // Supabase Edge Function: food-ai ("Ask AI" in CDM Food)
 // Changes the person's meal plan on request (diet, health reasons, budget, taste), adds foods that are not in the
 // catalogue, and answers food and nutrition questions. Everything runs with the person's own login, so row-level
-// security limits it to their own plan, foods and settings. Message text is not stored.
+// security limits it to their own plan, foods and settings. Message text is not stored for an ordinary
+// conversation -- only once someone asks for a human does a chat_sessions/chat_messages row start
+// (action "handoff"/"poll"/"send"; see migration 20261227090000_ai_chat_handoff.sql). Those three never
+// touch the AI, the AI on/off switch, or the daily-question gate: someone already talking to a person
+// shouldn't be blocked by any of that.
 //
 // Secrets: ANTHROPIC_API_KEY. Optional: FOOD_AI_MODEL (default claude-haiku-5-5). Daily limits are in the settings table.
+// Also optional, only used to alert CDM support when a chat is escalated: RESEND_API_KEY + LEAD_EMAIL_FROM/LEAD_EMAIL_TO,
+// TELEGRAM_BOT_TOKEN + TELEGRAM_OWNER_CHAT (CDM Food has no bot of its own to capture an owner chat id, so this is set
+// directly as a secret -- the same chat id used for CDM Studio's alerts, if it's the same Telegram account).
 // Deploy with "Verify JWT" ON.
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { addDays, capJson, cleanFood, cleanHistory, dayRange, isDay } from './lib.ts'
@@ -19,6 +26,33 @@ const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { sta
 const KEY = Deno.env.get('ANTHROPIC_API_KEY') ?? ''
 const MODEL = Deno.env.get('FOOD_AI_MODEL') ?? 'claude-haiku-5-5'
 const FOOD_COLS = 'id, country_code, name, description, meals, serving, kcal, protein_g, carbs_g, fat_g, fibre_g, tags, ingredients, cost_level, prep_minutes, source, owner_id'
+
+async function alertHandoff(info: { person: string; reason: string; sessionId: string }) {
+  const text = `CDM Food: ${info.person} needs a person.\nReason: ${info.reason || 'Asked for a person'}\nOpen it in Partners > Inbox.`
+  const jobs: Promise<unknown>[] = []
+  const token = Deno.env.get('TELEGRAM_BOT_TOKEN')
+  const chat = Deno.env.get('TELEGRAM_OWNER_CHAT')
+  if (token && chat) {
+    jobs.push(fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: Number(chat), text, disable_web_page_preview: true }),
+    }).then(async (r) => { if (!r.ok) console.error('telegram', r.status, (await r.text()).slice(0, 200)) }))
+  }
+  const resend = Deno.env.get('RESEND_API_KEY')
+  if (resend) {
+    jobs.push(fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${resend}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        from: Deno.env.get('LEAD_EMAIL_FROM') ?? 'CDM Food <onboarding@resend.dev>',
+        to: [Deno.env.get('LEAD_EMAIL_TO') ?? 'cdmtech26@gmail.com'],
+        subject: `CDM Food: ${info.person} needs a person`,
+        text,
+      }),
+    }).then(async (r) => { if (!r.ok) console.error('handoff email', r.status, (await r.text()).slice(0, 200)) }))
+  }
+  await Promise.allSettled(jobs)
+}
 
 const RULES = `You are "Ask AI" in CDM Food, a meal planner made by CDM Technologies for people in every country.
 You help the person plan meals they enjoy from their country's dishes, and change their plan to fit their tastes, budget, diet and health.
@@ -40,7 +74,8 @@ Health and safety:
 - You are not a doctor or dietitian. For medical conditions (diabetes, blood pressure, kidney or heart disease, pregnancy, allergies) give general healthy-eating guidance and suggest they confirm with their doctor or a dietitian, especially if they take medicine.
 - Never plan fewer than 1,200 kcal a day for an adult unless they say a doctor set it, and never suggest crash diets, long fasts or skipping meals to lose weight quickly.
 - If someone seems to be struggling with eating (fear of food, bingeing, purging, extreme restriction), do not give calorie or weight numbers; respond kindly and encourage them to talk to a doctor or someone they trust.
-- Nutrition figures in CDM Food are approximate.`
+- Nutrition figures in CDM Food are approximate.
+- If the person clearly asks for a human, or the problem is a payment issue, a bug, a complaint, or a food-safety concern you cannot confidently resolve, call talk_to_human with a short reason. Don't call it for an ordinary question you can still try to answer.`
 
 type Ctx = { db: ReturnType<typeof createClient>; uid: string; today: string; profile: Profile & Body & { country_code: string | null; notes: string | null; language: string }; changed: boolean; premium: boolean; recipe: { food_id: string; name: string } | null }
 
@@ -331,11 +366,19 @@ const TOOLS: { def: Record<string, unknown>; run: (c: Ctx, i: Record<string, unk
       return { saved: true }
     },
   },
+  {
+    def: {
+      name: 'talk_to_human', description: 'Hand this conversation to a CDM support person. Call this when the person clearly asks for a human, or the problem is a payment issue, a bug, a complaint, or a food-safety concern you cannot confidently resolve. A short reason, for the person picking this up.',
+      input_schema: { type: 'object', required: ['reason'], properties: { reason: { type: 'string', description: 'One short sentence: why a human is needed' } } },
+    },
+    async run(_c, i) {
+      return { requested: true, reason: typeof i.reason === 'string' ? i.reason.slice(0, 200) : '' }
+    },
+  },
 ]
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
-  if (await aiOff('cdmfood')) return aiOffResponse(cors)
   if (req.method !== 'POST') return json({ error: 'Method not allowed' }, 405)
   try {
     const body = await req.json().catch(() => ({}))
@@ -344,6 +387,39 @@ Deno.serve(async (req) => {
     const admin = createClient(url, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } })
     const { data: { user } } = await db.auth.getUser()
     if (!user) return json({ error: 'Please sign in again.' }, 401)
+
+    // handoff/poll/send never touch the AI, the AI on/off switch, or the daily-question gate --
+    // someone already talking to a person (or starting that conversation) shouldn't be blocked by any of it.
+    const action = typeof body.action === 'string' ? body.action : 'ask'
+    if (action === 'poll') {
+      const sessionId = String(body.session_id ?? '')
+      if (!sessionId) return json({ error: 'Missing session.' }, 400)
+      const { data, error } = await admin.rpc('chat_poll', { p_user: user.id, p_session: sessionId, p_after_id: Number(body.after_id) || 0 })
+      if (error) return json({ error: 'That chat could not be found.' }, 404)
+      return json(data)
+    }
+    if (action === 'send') {
+      const sessionId = String(body.session_id ?? '')
+      const text = String(body.body ?? '').trim().slice(0, 4000)
+      if (!sessionId || !text) return json({ error: 'Nothing to send.' }, 400)
+      const { error } = await admin.rpc('chat_add_message', { p_session: sessionId, p_sender: 'customer', p_body: text })
+      if (error) return json({ error: /ended/i.test(error.message) ? error.message : 'Could not send just now.' }, 400)
+      return json({ ok: true })
+    }
+    if (action === 'handoff') {
+      const history = cleanHistory(body.messages)
+      const page = typeof body.page === 'string' ? body.page.slice(0, 200) : null
+      const { data: sessionId, error } = await admin.rpc('chat_start_session', {
+        p_user: user.id, p_page: page, p_reason: 'Asked for a person',
+        p_history: history.map((m) => ({ role: m.role, content: m.content })),
+      })
+      if (error) return json({ error: 'Could not reach our team just now. Please try WhatsApp instead.' }, 400)
+      const { data: prof } = await db.from('profiles').select('display_name').eq('id', user.id).maybeSingle()
+      await alertHandoff({ person: prof?.display_name || user.email || 'A customer', reason: 'Asked for a person', sessionId })
+      return json({ session_id: sessionId, escalated: true, reply: "I've let our team know. Someone will join this chat shortly -- you can keep typing here." })
+    }
+
+    if (await aiOff('cdmfood')) return aiOffResponse(cors)
     if (!KEY) return json({ error: 'Ask AI is not set up yet.' })
     const { data: sw } = await admin.from('settings').select('ai_enabled').maybeSingle()
     if (sw && sw.ai_enabled === false) return json({ error: 'AI help is paused for a short while. Please try again later.' })
@@ -385,6 +461,27 @@ Deno.serve(async (req) => {
       reply = blocks.filter((b: { type: string }) => b.type === 'text').map((b: { text: string }) => b.text).join('\n').trim()
       const calls = blocks.filter((b: { type: string }) => b.type === 'tool_use')
       if (j.stop_reason !== 'tool_use' || !calls.length) break
+
+      // deno-lint-ignore no-explicit-any
+      const handoffCall = calls.find((c: any) => c.name === 'talk_to_human')
+      if (handoffCall) {
+        const reason = String((handoffCall.input as { reason?: unknown })?.reason ?? '').slice(0, 200) || 'The AI judged a human was needed'
+        const { data: sessionId, error: hErr } = await admin.rpc('chat_start_session', {
+          p_user: user.id, p_page: null, p_reason: reason,
+          p_history: history.map((m) => ({ role: m.role, content: m.content })),
+        })
+        if (!hErr) {
+          await admin.rpc('ai_add_tokens', { p_user: user.id, p_in: inTok, p_out: outTok })
+          const { data: prof2 } = await db.from('profiles').select('display_name').eq('id', user.id).maybeSingle()
+          await alertHandoff({ person: prof2?.display_name || user.email || 'A customer', reason, sessionId })
+          return json({
+            reply: reply || "I've let our team know. Someone will join this chat shortly -- you can keep typing here.",
+            used_today: g.used_today, daily_limit: g.daily_limit, premium: g.premium, session_id: sessionId, escalated: true,
+          })
+        }
+        // Could not start the handoff (rare) -- fall through and answer normally rather than leave the person stuck.
+      }
+
       messages.push({ role: 'assistant', content: blocks })
       const results = []
       for (const call of calls) {
