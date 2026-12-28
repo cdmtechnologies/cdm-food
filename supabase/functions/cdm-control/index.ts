@@ -52,6 +52,27 @@ const ACTIONS: Record<string, { partners?: boolean; run: (a: Admin, b: Record<st
       return rpc(a, 'food_owner_settings', { p_patch: patch, p_actor: w.actor })
     },
   },
+  // AI chat handoffs: a person in "Ask AI" asked for a human (food-ai's "Talk to a human" button),
+  // shown in CDM Partners > Inbox, replied to from there. Food has no organizations table, so the
+  // person's email is looked up here rather than joined in SQL.
+  chat_handoffs: {
+    partners: true,
+    run: async (a, b) => {
+      const status = typeof b.status === 'string' ? b.status.slice(0, 20) : null
+      const rows = (await rpc(a, 'cdm_control_chat_handoffs', { p_status: status })) as { id: string; user_id: string }[]
+      const emails: Record<string, string> = {}
+      for (const uid of [...new Set(rows.map((r) => r.user_id))]) {
+        const { data: u } = await a.auth.admin.getUserById(uid)
+        if (u?.user?.email) emails[uid] = u.user.email
+      }
+      return rows.map((r) => ({ ...r, user_email: emails[r.user_id] ?? null }))
+    },
+  },
+  chat_thread: { partners: true, run: (a, b) => rpc(a, 'cdm_control_chat_thread', { p_session: id(b.session ?? b.id) }) },
+  chat_reply: {
+    partners: true,
+    run: (a, b) => rpc(a, 'cdm_control_chat_reply', { p_session: id(b.session ?? b.id), p_body: String(b.body ?? '').slice(0, 4000) }),
+  },
 }
 
 Deno.serve(async (req) => {
